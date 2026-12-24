@@ -29,10 +29,30 @@ type summaryKey struct {
 	zone *time.Location
 }
 
+// summaryFlight is one fold in progress for a key at a version: the readers
+// that missed the cache for it wait on done and take val, so a busy gateway
+// that polls the panel and the pages at once works the log out once instead
+// of once per reader (#8494). Its value is the fold's, so no reader sees a
+// log older than the one it read.
+type summaryFlight struct {
+	done chan struct{}
+	val  Summary
+}
+
 var summaries struct {
 	sync.Mutex
-	entries map[summaryKey]summaryEntry
-	worked  int // how many summaries were worked out, for the tests
+	entries  map[summaryKey]summaryEntry
+	inflight map[summaryFlightKey]*summaryFlight
+	worked   int // how many summaries were worked out, for the tests
+}
+
+// summaryFlightKey names a fold: a key as read at one version of the log
+// with one state key. Two readers at the same version share the fold; a
+// newer append makes a new version, and the next reader folds that.
+type summaryFlightKey struct {
+	k       summaryKey
+	version uint64
+	meta    string
 }
 
 func indexedSummary(p Period, now time.Time) Summary { return topSummary(p, now, -1) }
@@ -87,9 +107,32 @@ func topSummary(p Period, now time.Time, n int) Summary {
 	if ok && old.version == snapshot.version && old.meta == meta && (n >= 0 && n <= len(old.value.Sessions) || old.value.SessionCount == len(old.value.Sessions)) {
 		return topOf(cloneSummary(old.value), n)
 	}
+	value := fold(k, p, now, snapshot, meta)
+	return topOf(value, n)
+}
+
+// fold works out k's summary over snapshot at version, or joins a fold
+// already working it out for the same key, version and state: a busy
+// gateway's readers (the menu bar's line, the pages polling it) missed the
+// cache together and each worked the whole log out again (#8494). The
+// answer is the fold's, at the version the reader read, so it is never
+// older than that read.
+func fold(k summaryKey, p Period, now time.Time, snapshot *logSnapshot, meta string) Summary {
+	fk := summaryFlightKey{k, snapshot.version, meta}
 	summaries.Lock()
+	if f, ok := summaries.inflight[fk]; ok {
+		summaries.Unlock()
+		<-f.done
+		return cloneSummary(f.val)
+	}
+	if summaries.inflight == nil {
+		summaries.inflight = map[summaryFlightKey]*summaryFlight{}
+	}
+	f := &summaryFlight{done: make(chan struct{})}
+	summaries.inflight[fk] = f
 	summaries.worked++
 	summaries.Unlock()
+
 	value := foldSummary(k, p, now, snapshot, meta)
 	// the cache keeps a copy with the top sessions only; the answer has as
 	// many as asked
@@ -97,14 +140,17 @@ func topSummary(p Period, now time.Time, n int) Summary {
 	kept.Sessions = kept.Sessions[:min(len(kept.Sessions), summaryCacheSessions)]
 	kept = cloneSummary(kept)
 	summaries.Lock()
-	if summaries.entries == nil {
-		summaries.entries = map[summaryKey]summaryEntry{}
-	}
 	if previous := summaries.entries[k]; previous.version <= snapshot.version {
+		if summaries.entries == nil {
+			summaries.entries = map[summaryKey]summaryEntry{}
+		}
 		summaries.entries[k] = summaryEntry{snapshot.version, meta, kept}
 	}
+	f.val = cloneSummary(value)
+	delete(summaries.inflight, fk)
 	summaries.Unlock()
-	return topOf(value, n)
+	close(f.done)
+	return value
 }
 
 // topOf is s with its top n sessions (all for n < 0).
